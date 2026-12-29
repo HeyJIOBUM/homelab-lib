@@ -18,7 +18,7 @@ import (
 
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 
-	semconv "go.opentelemetry.io/otel/semconv/v1.17.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
@@ -77,11 +77,17 @@ func NewTelemetryWithConfig(appCfg configloader.HomelabAppConfig, cfg TelemetryC
 	cfg.ServiceName = appCfg.AppName
 	cfg.Environment = appCfg.AppEnv
 
-	res := sdkresource.NewWithAttributes(
-		semconv.SchemaURL,
-		semconv.ServiceName(cfg.ServiceName),
-		semconv.DeploymentEnvironment(cfg.Environment),
+	res, err := sdkresource.Merge(
+		sdkresource.Default(),
+		sdkresource.NewWithAttributes(
+			semconv.SchemaURL,
+			semconv.ServiceName(cfg.ServiceName),
+			semconv.DeploymentEnvironmentNameKey.String(cfg.Environment),
+		),
 	)
+	if err != nil {
+		return nil, fmt.Errorf("merge resources: %w", err)
+	}
 
 	t := &Telemetry{config: cfg}
 
@@ -140,30 +146,27 @@ func (t *Telemetry) NewTracer(scopeName string) trace.Tracer {
 }
 
 func (t *Telemetry) Shutdown(ctx context.Context) error {
-	var errs []error
+	var shutdownFuncs []func(context.Context) error
 
 	if t.TraceProvider != nil {
-		if err := t.TraceProvider.Shutdown(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("trace: %w", err))
-		}
+		shutdownFuncs = append(shutdownFuncs, t.TraceProvider.Shutdown)
 		t.TraceProvider = nil
 	}
-
 	if t.MeterProvider != nil {
-		if err := t.MeterProvider.Shutdown(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("meter: %w", err))
-		}
+		shutdownFuncs = append(shutdownFuncs, t.MeterProvider.Shutdown)
 		t.MeterProvider = nil
 	}
-
 	if t.LogProvider != nil {
-		if err := t.LogProvider.Shutdown(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("log: %w", err))
-		}
+		shutdownFuncs = append(shutdownFuncs, t.LogProvider.Shutdown)
 		t.LogProvider = nil
 	}
 
-	return errors.Join(errs...)
+	var err error
+	for _, fn := range shutdownFuncs {
+		err = errors.Join(err, fn(ctx))
+	}
+
+	return err
 }
 
 func newLoggerProvider(_ TelemetryConfig, res *sdkresource.Resource) (*sdklog.LoggerProvider, error) {
@@ -189,7 +192,7 @@ func newTracerProvider(cfg TelemetryConfig, res *sdkresource.Resource) (*sdktrac
 		stdouttrace.WithWriter(os.Stdout),
 	)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create stdout trace exporter: %w", err)
 	}
 
 	provider := sdktrace.NewTracerProvider(
@@ -207,7 +210,7 @@ func newMeterProvider(cfg TelemetryConfig, res *sdkresource.Resource) (*sdkmetri
 		stdoutmetric.WithWriter(os.Stdout),
 	)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create stdout metric exporter: %w", err)
 	}
 
 	provider := sdkmetric.NewMeterProvider(
@@ -247,7 +250,7 @@ func parseLevel(s string) slog.Level {
 		return slog.LevelDebug
 	case "info":
 		return slog.LevelInfo
-	case "warn":
+	case "warn", "warning":
 		return slog.LevelWarn
 	case "error":
 		return slog.LevelError
